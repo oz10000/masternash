@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-scanner_lab.py — Laboratorio de gestión de posiciones sobre el núcleo original.
-MISMAS SEÑALES. MISMA MATEMÁTICA. NUEVA INVESTIGACIÓN DE GESTIÓN.
+scanner_lab.py — Laboratorio de gestión sobre el núcleo original.
+Incluye _call_fetch_recent: wrapper que adapta la llamada a WagnerJunkToys4.fetch_recent
+según su firma real (evita 'multiple values for argument days').
 """
 from __future__ import annotations
-import os, sys, json, math, itertools
+import os, sys, json, math, itertools, inspect, hashlib
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional, Literal
 from dataclasses import dataclass, field
-import hashlib
 import numpy as np
 import pandas as pd
 import yaml
 
 from WagnerJunkToys4 import (
-    load_config, fetch_recent, compute_dog_score, resample_tf,
+    load_config, fetch_recent as _wagner_fetch_recent,
+    compute_dog_score, resample_tf,
     compute_metrics, monte_carlo, bootstrap,
-    simulate_short_v3,          # ← MOTOR ORIGINAL, NO REEMPLAZAR
+    simulate_short_v3,
     costs_v2_roundtrip,
     BASE_DIR, RESULTS_DIR, CACHE_DIR,
 )
@@ -27,8 +28,43 @@ try:
     from WagnerJunkToys4 import _interval_minutes
 except ImportError:
     def _interval_minutes(tf):
-        return {"1m":1,"3m":3,"5m":5,"15m":15,"30m":30,
-                "1h":60,"2h":120,"4h":240,"1D":1440}.get(tf, 60)
+        return {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30,
+                "1h": 60, "2h": 120, "4h": 240, "1D": 1440}.get(tf, 60)
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# 0. WRAPPER PARA fetch_recent — adapta la firma real
+# ══════════════════════════════════════════════════════════════════════════
+
+def _call_fetch_recent(symbol, timeframe, days, exchange="auto"):
+    """
+    Llama a WagnerJunkToys4.fetch_recent de forma robusta.
+
+    Inspecciona la firma real y mapea por nombre. Evita conflictos del tipo
+    'got multiple values for argument days' cuando days está en posición
+    distinta a la esperada.
+    """
+    fn = _wagner_fetch_recent
+    sig = inspect.signature(fn)
+    name_map = {
+        "symbol": symbol, "sym": symbol,
+        "timeframe": timeframe, "tf": timeframe,
+        "days": days,
+        "exchange": exchange,
+    }
+    positional = []
+    keyword = {}
+    for pname, p in sig.parameters.items():
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL,
+                      inspect.Parameter.VAR_KEYWORD):
+            continue
+        if pname in name_map:
+            if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                positional.append(name_map[pname])
+            else:
+                keyword[pname] = name_map[pname]
+        # parámetros requeridos desconocidos: se dejan al default del wrapper
+    return fn(*positional, **keyword)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -90,7 +126,6 @@ class SignalSet:
 
 
 def generate_signals(df, score, atr, cfg: SignalConfig, htf_context=None) -> SignalSet:
-    """Señal idéntica a la original: score < threshold, warmup, MTF opcional."""
     n = len(df)
     mask = np.asarray(score, dtype=float) < cfg.threshold
     if cfg.mtf_enabled and htf_context is not None:
@@ -116,12 +151,11 @@ def generate_signals(df, score, atr, cfg: SignalConfig, htf_context=None) -> Sig
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 3. GESTIÓN DE POSICIONES — ENVUELVE simulate_short_v3, NO LO REEMPLAZA
+# 3. GESTIÓN — envuelve simulate_short_v3, no lo reemplaza
 # ══════════════════════════════════════════════════════════════════════════
 
 @dataclass(frozen=True)
 class ManagementPolicy:
-    """Describe solo la gestión. Las entradas vienen de SignalSet."""
     label: str
     tp_mode: str = "rr"
     tp_value: float = 2.5
@@ -131,13 +165,12 @@ class ManagementPolicy:
     be_offset_pct: float = 0.0
     pl_trigger_pct: float = 0.0
     pl_lock_pct: float = 0.0
-    trail_mode: str = "none"          # none | immediate | activation
+    trail_mode: str = "none"
     trail_activation_pct: float = 0.0
     trail_dist_atr: float = 1.5
 
 
 def policy_to_legacy_params(policy: ManagementPolicy) -> dict:
-    """Traduce la política al dict que espera simulate_short_v3."""
     return {
         "tp_mode": policy.tp_mode, "tp_value": policy.tp_value,
         "sl_mode": policy.sl_mode, "sl_value": policy.sl_value,
@@ -153,50 +186,37 @@ def policy_to_legacy_params(policy: ManagementPolicy) -> dict:
 
 def simulate_management(df, sigset: SignalSet, policy: ManagementPolicy,
                         atr, cost_bps=0.0) -> list:
-    """
-    Llama al MOTOR ORIGINAL simulate_short_v3 con las entradas congeladas.
-    No reimplementa la lógica de TP/SL/BE/trailing.
-    """
     params = policy_to_legacy_params(policy)
-    # simulate_short_v3 recibe la señal; se le pasan los mismos entries.
-    trades = simulate_short_v3(
+    return simulate_short_v3(
         df, sigset.entries, sigset.entry_prices,
         atr=atr, direction=sigset.direction,
         **params, cost_bps_roundtrip=cost_bps,
     )
-    return trades
 
 
 def build_management_variants(grids: dict) -> list:
-    """Genera la matriz de políticas de gestión sobre la MISMA señal."""
     variants = []
-    # Base TP/SL
     for tp in grids["tp_rr"]:
         for sl in grids["sl_atr"]:
             variants.append(ManagementPolicy(
                 label=f"tp{tp}_sl{sl}", tp_value=tp, sl_value=sl))
-    # Profit Lock
     for a in grids["pl_activation_pct"]:
         for d in grids["pl_distance_pct"]:
             variants.append(ManagementPolicy(
                 label=f"pl_{a}_{d}", pl_trigger_pct=a, pl_lock_pct=d))
-    # Break Even
     for t in grids["be_trigger_pct"]:
         for o in grids["be_offset_pct"]:
             variants.append(ManagementPolicy(
                 label=f"be_{t}_{o}", be_trigger_pct=t, be_offset_pct=o))
-    # Trailing inmediato
     for d in grids["trail_distance_atr"]:
         variants.append(ManagementPolicy(
             label=f"trail_imm_{d}", trail_mode="immediate",
             trail_dist_atr=d))
-    # Trailing con activación
     for a in grids["trail_activation_pct"]:
         for d in grids["trail_distance_atr"]:
             variants.append(ManagementPolicy(
                 label=f"trail_act_{a}_{d}", trail_mode="activation",
                 trail_activation_pct=a, trail_dist_atr=d))
-    # Combinaciones (PL + trailing, BE + trailing)
     for a in grids["pl_activation_pct"][:3]:
         for d in grids["trail_distance_atr"][:3]:
             variants.append(ManagementPolicy(
@@ -207,13 +227,13 @@ def build_management_variants(grids: dict) -> list:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 4. MÉTRICAS — REUTILIZA compute_metrics ORIGINAL
+# 4. MÉTRICAS — envuelve compute_metrics original
 # ══════════════════════════════════════════════════════════════════════════
 
 def compute_trade_metrics(trades: list) -> dict:
-    """Envuelve compute_metrics original; añade campos de gestión."""
     if not trades:
-        return {"N": 0, "PF": 0.0, "WR": 0.0, "DD": 0.0, "Exp_bps": 0.0}
+        return {"N": 0, "PF": 0.0, "WR": 0.0, "DD": 0.0, "Exp_bps": 0.0,
+                "exit_reason_counts": {}}
     pnls = np.array([t.get("pnl_bps", 0.0) for t in trades], dtype=float)
     wins, losses = pnls[pnls > 0], pnls[pnls < 0]
     wr = len(wins) / len(pnls) * 100
@@ -225,18 +245,15 @@ def compute_trade_metrics(trades: list) -> dict:
     for t in trades:
         r = t.get("exit_reason", "unknown")
         reasons[r] = reasons.get(r, 0) + 1
-    return {
-        "N": len(trades),
-        "WR": round(wr, 2),
-        "PF": round(float(pf), 3),
-        "Exp_bps": round(float(pnls.mean()), 3),
-        "DD": round(dd, 2),
-        "exit_reason_counts": reasons,
-    }
+    return {"N": len(trades), "WR": round(wr, 2),
+            "PF": round(float(pf), 3),
+            "Exp_bps": round(float(pnls.mean()), 3),
+            "DD": round(dd, 2),
+            "exit_reason_counts": reasons}
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 5. VALIDACIÓN ESTADÍSTICA (PBO determinista, DSR con n_trials)
+# 5. VALIDACIÓN — PBO determinista, DSR con n_trials
 # ══════════════════════════════════════════════════════════════════════════
 
 def cscv_pbo(returns_matrix: np.ndarray, n_blocks: int = 10) -> dict:
@@ -246,7 +263,7 @@ def cscv_pbo(returns_matrix: np.ndarray, n_blocks: int = 10) -> dict:
     bs = T // n_blocks
     if bs < 2:
         return {"pbo": None, "reason": "bloques demasiado pequeños"}
-    blocks = [returns_matrix[i*bs:(i+1)*bs] for i in range(n_blocks)]
+    blocks = [returns_matrix[i * bs:(i + 1) * bs] for i in range(n_blocks)]
     lambdas = []
     for is_idx in itertools.combinations(range(n_blocks), n_blocks // 2):
         oos_idx = tuple(set(range(n_blocks)) - set(is_idx))
@@ -277,7 +294,7 @@ def dsr(sharpe: float, n_obs: int, n_trials: Optional[int],
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 6. ORQUESTACIÓN — MANTIENE run_full_lab COMPATIBLE
+# 6. ORQUESTACIÓN — usa _call_fetch_recent en TODAS las llamadas
 # ══════════════════════════════════════════════════════════════════════════
 
 def run_full_lab(symbols=None, days=365, timeframes=None, exchange="auto",
@@ -290,13 +307,13 @@ def run_full_lab(symbols=None, days=365, timeframes=None, exchange="auto",
     os.makedirs(out_dir, exist_ok=True)
     grids = _get_grids(cfg.get("global", {}) or {})
 
-    report = {"version": "5.0-nucleo-preservado",
+    report = {"version": "5.1-nucleo-preservado",
               "generated_at": datetime.now(timezone.utc).isoformat(),
               "assets": [], "management_matrix": []}
 
     for sym in symbols:
         for tf in timeframes:
-            df = fetch_recent(sym, tf, days=days, exchange=exchange)
+            df = _call_fetch_recent(sym, tf, days, exchange)
             if df is None or len(df) < 100:
                 continue
             score = compute_dog_score(df, cfg)
@@ -309,7 +326,6 @@ def run_full_lab(symbols=None, days=365, timeframes=None, exchange="auto",
             sigset = generate_signals(df, score, atr, scfg)
             sigset.symbol, sigset.timeframe = sym, tf
 
-            # Base: política con los parámetros originales del activo
             base = ManagementPolicy(
                 label="base_original",
                 tp_value=cfg.get("tp_value", 2.5),
