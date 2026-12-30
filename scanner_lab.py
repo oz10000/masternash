@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 scanner_lab.py — Laboratorio de gestión sobre el núcleo original.
-Incluye _call_fetch_recent: wrapper que adapta la llamada a WagnerJunkToys4.fetch_recent
-según su firma real (evita 'multiple values for argument days').
+Fix: _extract_score normaliza el retorno de compute_dog_score (tupla heterogénea)
+a un array 1D de floats.
 """
 from __future__ import annotations
 import os, sys, json, math, itertools, inspect, hashlib
@@ -33,27 +33,17 @@ except ImportError:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 0. WRAPPER PARA fetch_recent — adapta la firma real
+# 0. WRAPPERS ROBUSTOS
 # ══════════════════════════════════════════════════════════════════════════
 
 def _call_fetch_recent(symbol, timeframe, days, exchange="auto"):
-    """
-    Llama a WagnerJunkToys4.fetch_recent de forma robusta.
-
-    Inspecciona la firma real y mapea por nombre. Evita conflictos del tipo
-    'got multiple values for argument days' cuando days está en posición
-    distinta a la esperada.
-    """
+    """Llama a fetch_recent mapeando argumentos por nombre (evita conflictos)."""
     fn = _wagner_fetch_recent
     sig = inspect.signature(fn)
-    name_map = {
-        "symbol": symbol, "sym": symbol,
-        "timeframe": timeframe, "tf": timeframe,
-        "days": days,
-        "exchange": exchange,
-    }
-    positional = []
-    keyword = {}
+    name_map = {"symbol": symbol, "sym": symbol,
+                "timeframe": timeframe, "tf": timeframe,
+                "days": days, "exchange": exchange}
+    positional, keyword = [], {}
     for pname, p in sig.parameters.items():
         if p.kind in (inspect.Parameter.VAR_POSITIONAL,
                       inspect.Parameter.VAR_KEYWORD):
@@ -63,12 +53,130 @@ def _call_fetch_recent(symbol, timeframe, days, exchange="auto"):
                 positional.append(name_map[pname])
             else:
                 keyword[pname] = name_map[pname]
-        # parámetros requeridos desconocidos: se dejan al default del wrapper
     return fn(*positional, **keyword)
 
 
+_FIRST_SCORE_DIAG = {"done": False}
+
+
+def _extract_score(raw, expected_len=None):
+    """
+    Normaliza el resultado de compute_dog_score a un array 1D de floats.
+    Maneja: ndarray, Series, DataFrame, dict, tuple/list (heterogéneo),
+    namedtuple, structured array.
+    """
+    if not _FIRST_SCORE_DIAG["done"]:
+        _FIRST_SCORE_DIAG["done"] = True
+        print(f"[scanner_lab] compute_dog_score → {type(raw).__name__}")
+        if isinstance(raw, (tuple, list)):
+            print(f"  len={len(raw)} · tipos="
+                  f"{[type(x).__name__ for x in raw]}")
+            for i, x in enumerate(raw):
+                shape = getattr(x, "shape", None)
+                size = getattr(x, "size", None)
+                print(f"  [{i}] {type(x).__name__} "
+                      f"shape={shape} size={size}")
+
+    # ndarray 1D / 2D con una columna
+    if isinstance(raw, np.ndarray):
+        if raw.dtype.names:  # structured array
+            for name in ("score", "dog_score", "Score"):
+                if name in raw.dtype.names:
+                    return raw[name].astype(float).ravel()
+            raise ValueError(f"structured array sin score: {raw.dtype.names}")
+        if raw.ndim == 1:
+            return raw.astype(float)
+        if raw.ndim == 2 and raw.shape[1] >= 1:
+            return raw[:, 0].astype(float)
+        raise ValueError(f"ndarray forma no reconocida: {raw.shape}")
+
+    # Series
+    if isinstance(raw, pd.Series):
+        return raw.to_numpy(dtype=float)
+
+    # DataFrame
+    if isinstance(raw, pd.DataFrame):
+        for col in ("score", "dog_score", "Score", "SCORE"):
+            if col in raw.columns:
+                return raw[col].to_numpy(dtype=float)
+        num = raw.select_dtypes(include=[np.number])
+        if num.shape[1] >= 1:
+            return num.iloc[:, 0].to_numpy(dtype=float)
+        raise ValueError(f"DataFrame sin columna score: {list(raw.columns)}")
+
+    # dict
+    if isinstance(raw, dict):
+        for k in ("score", "dog_score", "Score", "SCORE", "scores"):
+            if k in raw:
+                return _extract_score(raw[k], expected_len)
+        for v in raw.values():
+            try:
+                return _extract_score(v, expected_len)
+            except Exception:
+                continue
+        raise ValueError(f"dict sin score: {list(raw.keys())}")
+
+    # tuple / list (namedtuple es subclase de tuple)
+    if isinstance(raw, (tuple, list)):
+        candidates = []
+        for i, item in enumerate(raw):
+            try:
+                arr = _extract_score(item, None)
+                if arr is not None and arr.size > 0:
+                    candidates.append((i, arr))
+            except Exception:
+                continue
+        if not candidates:
+            raise ValueError(
+                f"tuple/list de {len(raw)} sin array numérico. "
+                f"Tipos={[type(x).__name__ for x in raw]}")
+        if expected_len is not None:
+            exact = [(i, a) for i, a in candidates if a.size == expected_len]
+            if exact:
+                return exact[0][1]
+        candidates.sort(key=lambda x: (-x[1].size, x[0]))
+        return candidates[0][1]
+
+    raise ValueError(f"tipo de score no reconocido: {type(raw).__name__}")
+
+
+def _align_to_df(arr, df):
+    """Alinea longitud del array al tamaño del DataFrame."""
+    arr = np.asarray(arr, dtype=float).ravel()
+    n = len(df)
+    if len(arr) == n:
+        return arr
+    if len(arr) > n:
+        return arr[:n]
+    out = np.full(n, np.nan, dtype=float)
+    out[:len(arr)] = arr
+    return out
+
+
+def _extract_atr(df, period=14):
+    """Extrae ATR del DataFrame o lo calcula si no existe."""
+    if "atr" in df.columns:
+        atr = df["atr"].to_numpy(dtype=float)
+        if np.isfinite(atr).sum() > period:
+            return atr
+    h = df["high"].to_numpy(float)
+    l = df["low"].to_numpy(float)
+    c = df["close"].to_numpy(float)
+    prev_c = np.concatenate([[c[0]], c[:-1]])
+    tr = np.maximum(h - l, np.maximum(np.abs(h - prev_c), np.abs(l - prev_c)))
+    atr = pd.Series(tr).rolling(period).mean()
+    atr = atr.bfill().fillna(tr.mean()).to_numpy(float)
+    return atr
+
+
+def get_score(df, cfg):
+    """API pública: devuelve array 1D alineado con df."""
+    raw = compute_dog_score(df, cfg)
+    return _align_to_df(_extract_score(raw, expected_len=len(df)), df)
+
+
 # ══════════════════════════════════════════════════════════════════════════
-# 1. GRIDS CONFIGURABLES
+# 1. GRIDS
 # ══════════════════════════════════════════════════════════════════════════
 
 DEFAULT_GRIDS = {
@@ -83,7 +191,7 @@ DEFAULT_GRIDS = {
 }
 
 
-def _get_grids(global_cfg: dict) -> dict:
+def _get_grids(global_cfg):
     grids = dict(DEFAULT_GRIDS)
     for k, v in (global_cfg.get("grids") or {}).items():
         if isinstance(v, list) and v:
@@ -92,7 +200,7 @@ def _get_grids(global_cfg: dict) -> dict:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 2. SEÑALES — ÚNICA IMPLEMENTACIÓN (delega en compute_dog_score)
+# 2. SEÑALES
 # ══════════════════════════════════════════════════════════════════════════
 
 @dataclass(frozen=True)
@@ -125,7 +233,9 @@ class SignalSet:
         return int(self.entries.sum())
 
 
-def generate_signals(df, score, atr, cfg: SignalConfig, htf_context=None) -> SignalSet:
+def generate_signals(df, score, atr, cfg: SignalConfig, htf_context=None):
+    """score debe ser array 1D alineado con df."""
+    score = _align_to_df(_extract_score(score, expected_len=len(df)), df)
     n = len(df)
     mask = np.asarray(score, dtype=float) < cfg.threshold
     if cfg.mtf_enabled and htf_context is not None:
@@ -151,7 +261,7 @@ def generate_signals(df, score, atr, cfg: SignalConfig, htf_context=None) -> Sig
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 3. GESTIÓN — envuelve simulate_short_v3, no lo reemplaza
+# 3. GESTIÓN
 # ══════════════════════════════════════════════════════════════════════════
 
 @dataclass(frozen=True)
@@ -170,8 +280,34 @@ class ManagementPolicy:
     trail_dist_atr: float = 1.5
 
 
-def policy_to_legacy_params(policy: ManagementPolicy) -> dict:
-    return {
+def _call_simulate_short_v3(df, entries, entry_prices, atr, direction, params):
+    """Wrapper robusto: mapea argumentos por nombre a simulate_short_v3."""
+    fn = simulate_short_v3
+    sig = inspect.signature(fn)
+    name_map = {
+        "df": df, "data": df, "dataframe": df,
+        "entries": entries, "signals": entries, "entry_signals": entries,
+        "entry_prices": entry_prices, "prices": entry_prices,
+        "atr": atr, "atr_arr": atr, "atr_array": atr,
+        "direction": direction, "side": direction,
+        "cost_bps_roundtrip": params.get("cost_bps_roundtrip", 0.0),
+    }
+    name_map.update(params)
+    positional, keyword = [], {}
+    for pname, p in sig.parameters.items():
+        if p.kind in (inspect.Parameter.VAR_POSITIONAL,
+                      inspect.Parameter.VAR_KEYWORD):
+            continue
+        if pname in name_map:
+            if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                positional.append(name_map[pname])
+            else:
+                keyword[pname] = name_map[pname]
+    return fn(*positional, **keyword)
+
+
+def simulate_management(df, sigset, policy, atr, cost_bps=0.0):
+    params = {
         "tp_mode": policy.tp_mode, "tp_value": policy.tp_value,
         "sl_mode": policy.sl_mode, "sl_value": policy.sl_value,
         "be_trigger_pct": policy.be_trigger_pct,
@@ -181,20 +317,14 @@ def policy_to_legacy_params(policy: ManagementPolicy) -> dict:
         "trail_mode": policy.trail_mode,
         "trail_activation_pct": policy.trail_activation_pct,
         "trail_dist_atr": policy.trail_dist_atr,
+        "cost_bps_roundtrip": cost_bps,
     }
+    return _call_simulate_short_v3(
+        df, sigset.entries, sigset.entry_prices, atr,
+        sigset.direction, params)
 
 
-def simulate_management(df, sigset: SignalSet, policy: ManagementPolicy,
-                        atr, cost_bps=0.0) -> list:
-    params = policy_to_legacy_params(policy)
-    return simulate_short_v3(
-        df, sigset.entries, sigset.entry_prices,
-        atr=atr, direction=sigset.direction,
-        **params, cost_bps_roundtrip=cost_bps,
-    )
-
-
-def build_management_variants(grids: dict) -> list:
+def build_management_variants(grids):
     variants = []
     for tp in grids["tp_rr"]:
         for sl in grids["sl_atr"]:
@@ -210,8 +340,7 @@ def build_management_variants(grids: dict) -> list:
                 label=f"be_{t}_{o}", be_trigger_pct=t, be_offset_pct=o))
     for d in grids["trail_distance_atr"]:
         variants.append(ManagementPolicy(
-            label=f"trail_imm_{d}", trail_mode="immediate",
-            trail_dist_atr=d))
+            label=f"trail_imm_{d}", trail_mode="immediate", trail_dist_atr=d))
     for a in grids["trail_activation_pct"]:
         for d in grids["trail_distance_atr"]:
             variants.append(ManagementPolicy(
@@ -227,10 +356,10 @@ def build_management_variants(grids: dict) -> list:
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 4. MÉTRICAS — envuelve compute_metrics original
+# 4. MÉTRICAS
 # ══════════════════════════════════════════════════════════════════════════
 
-def compute_trade_metrics(trades: list) -> dict:
+def compute_trade_metrics(trades):
     if not trades:
         return {"N": 0, "PF": 0.0, "WR": 0.0, "DD": 0.0, "Exp_bps": 0.0,
                 "exit_reason_counts": {}}
@@ -248,53 +377,11 @@ def compute_trade_metrics(trades: list) -> dict:
     return {"N": len(trades), "WR": round(wr, 2),
             "PF": round(float(pf), 3),
             "Exp_bps": round(float(pnls.mean()), 3),
-            "DD": round(dd, 2),
-            "exit_reason_counts": reasons}
+            "DD": round(dd, 2), "exit_reason_counts": reasons}
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# 5. VALIDACIÓN — PBO determinista, DSR con n_trials
-# ══════════════════════════════════════════════════════════════════════════
-
-def cscv_pbo(returns_matrix: np.ndarray, n_blocks: int = 10) -> dict:
-    T, N = returns_matrix.shape
-    if n_blocks % 2 != 0 or n_blocks < 2 or N < 2:
-        return {"pbo": None, "reason": "insuficientes bloques o trials"}
-    bs = T // n_blocks
-    if bs < 2:
-        return {"pbo": None, "reason": "bloques demasiado pequeños"}
-    blocks = [returns_matrix[i * bs:(i + 1) * bs] for i in range(n_blocks)]
-    lambdas = []
-    for is_idx in itertools.combinations(range(n_blocks), n_blocks // 2):
-        oos_idx = tuple(set(range(n_blocks)) - set(is_idx))
-        is_d = np.vstack([blocks[i] for i in is_idx]).mean(axis=0)
-        oos_d = np.vstack([blocks[i] for i in oos_idx]).mean(axis=0)
-        best = int(np.argmax(is_d))
-        lam = (int(np.sum(oos_d <= oos_d[best])) + 1) / (N + 1)
-        lambdas.append(lam)
-    pbo = float(np.mean([l <= 0.5 for l in lambdas]))
-    return {"pbo": round(pbo, 4), "n_blocks": n_blocks,
-            "n_trials": N, "lambdas": [round(l, 4) for l in lambdas]}
-
-
-def dsr(sharpe: float, n_obs: int, n_trials: Optional[int],
-        skew: float = 0.0, kurtosis: float = 3.0) -> dict:
-    if n_obs < 2 or n_trials is None or n_trials < 1:
-        return {"dsr": None, "dsr_status": "insufficient_inputs"}
-    from math import sqrt, log
-    from statistics import NormalDist
-    euler = 0.5772156649
-    emc = euler + log(log(n_trials)) if n_trials > 1 else euler
-    sr0 = (1 - euler) * emc
-    denom = 1 - skew * sharpe + (kurtosis - 1) / 4 * sharpe ** 2
-    if denom <= 0:
-        return {"dsr": None, "dsr_status": "degenerate"}
-    z = (sharpe - sr0) * sqrt(n_obs - 1) / sqrt(denom)
-    return {"dsr": round(NormalDist().cdf(z), 4), "dsr_n_trials": n_trials}
-
-
-# ══════════════════════════════════════════════════════════════════════════
-# 6. ORQUESTACIÓN — usa _call_fetch_recent en TODAS las llamadas
+# 5. ORQUESTACIÓN
 # ══════════════════════════════════════════════════════════════════════════
 
 def run_full_lab(symbols=None, days=365, timeframes=None, exchange="auto",
@@ -307,7 +394,7 @@ def run_full_lab(symbols=None, days=365, timeframes=None, exchange="auto",
     os.makedirs(out_dir, exist_ok=True)
     grids = _get_grids(cfg.get("global", {}) or {})
 
-    report = {"version": "5.1-nucleo-preservado",
+    report = {"version": "5.2-nucleo-preservado",
               "generated_at": datetime.now(timezone.utc).isoformat(),
               "assets": [], "management_matrix": []}
 
@@ -316,9 +403,8 @@ def run_full_lab(symbols=None, days=365, timeframes=None, exchange="auto",
             df = _call_fetch_recent(sym, tf, days, exchange)
             if df is None or len(df) < 100:
                 continue
-            score = compute_dog_score(df, cfg)
-            atr = df["atr"].to_numpy(dtype=float) if "atr" in df.columns \
-                else np.ones(len(df))
+            score = get_score(df, cfg)
+            atr = _extract_atr(df)
             scfg = SignalConfig(
                 threshold=cfg.get("score_threshold", 20.0),
                 direction=cfg.get("direction", "SHORT"),
@@ -338,16 +424,14 @@ def run_full_lab(symbols=None, days=365, timeframes=None, exchange="auto",
                 tr = simulate_management(df, sigset, pol, atr)
                 variants_results.append({
                     "policy": pol.label,
-                    "metrics": compute_trade_metrics(tr),
-                })
+                    "metrics": compute_trade_metrics(tr)})
 
             report["assets"].append({
                 "symbol": sym, "timeframe": tf,
                 "signal_file_hash": sigset.signal_file_hash,
                 "n_signals": sigset.n_signals(),
                 "base_metrics": m_base,
-                "variants": variants_results,
-            })
+                "variants": variants_results})
 
     jpath = os.path.join(out_dir, "research_report.json")
     with open(jpath, "w", encoding="utf-8") as f:
