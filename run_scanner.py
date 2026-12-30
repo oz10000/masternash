@@ -4,10 +4,10 @@
 from __future__ import annotations
 import argparse, json, os, sys, subprocess
 from scanner_lab import (
-    run_full_lab, generate_signals, SignalConfig, _call_fetch_recent,
+    run_full_lab, generate_signals, SignalConfig,
+    _call_fetch_recent, get_score, _extract_atr,
 )
 from scanner_engine import scan_market, load_config
-from WagnerJunkToys4 import compute_dog_score
 
 
 def cmd_lab(args):
@@ -38,9 +38,8 @@ def cmd_compat(args):
     df = _call_fetch_recent(args.symbol, args.timeframe, args.days, "auto")
     if df is None:
         print("sin datos"); return 2
-    score = compute_dog_score(df, {})
-    atr = df["atr"].to_numpy(dtype=float) if "atr" in df.columns \
-        else None
+    score = get_score(df, {})
+    atr = _extract_atr(df)
     scfg = SignalConfig(threshold=args.threshold, warmup=300)
     new_sig = generate_signals(df, score, atr, scfg)
     report = {
@@ -48,9 +47,9 @@ def cmd_compat(args):
         "n_signals_new": new_sig.n_signals(),
         "signal_file_hash": new_sig.signal_file_hash,
         "legacy_available": False,
-        "legacy_note": ("El generador legacy _generate_signals_from no está "
-                        "en esta rama. La señal nueva delega en "
-                        "compute_dog_score original."),
+        "legacy_note": ("El generador legacy no está en esta rama. "
+                        "La señal nueva delega en compute_dog_score "
+                        "original vía get_score()."),
     }
     with open(args.out or "compat_report.json", "w") as f:
         json.dump(report, f, indent=2)
