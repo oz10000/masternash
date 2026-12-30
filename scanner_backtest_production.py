@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-scanner_backtest_production.py — Backtest de producción (restaurado).
-Solo consume validation.approved is True. Usa simulate_short_v3.
-"""
+"""scanner_backtest_production.py — backtest de producción (usa wrapper)."""
 from __future__ import annotations
 import os, json
 from datetime import datetime, timezone
-import numpy as np
-import pandas as pd
 
 from WagnerJunkToys4 import (
-    fetch_recent, compute_dog_score, simulate_short_v3,
-    compute_metrics, _interval_minutes,
+    compute_dog_score, simulate_short_v3, compute_metrics,
 )
-from scanner_lab import generate_signals, SignalConfig, SignalSet
+from scanner_lab import generate_signals, SignalConfig, _call_fetch_recent
 from scanner_engine import load_config
 
 
@@ -22,7 +16,8 @@ def load_approved_assets(cfg_path="scanner_config.yaml"):
     cfg = load_config(cfg_path)
     assets = cfg.get("assets", {}) or {}
     approved = {k: a for k, a in assets.items()
-                if a.get("enabled") and (a.get("validation") or {}).get("approved") is True}
+                if a.get("enabled")
+                and (a.get("validation") or {}).get("approved") is True}
     return cfg.get("global", {}) or {}, approved
 
 
@@ -35,12 +30,12 @@ def run(cfg_path="scanner_config.yaml", days=365):
     for key, acfg in approved.items():
         sym = acfg.get("symbol", key)
         tf = acfg.get("timeframe", "1h")
-        df = fetch_recent(sym, tf, days=days)
+        df = _call_fetch_recent(sym, tf, days, "auto")
         if df is None or len(df) < 50:
             continue
         score = compute_dog_score(df, global_cfg)
         atr = df["atr"].to_numpy(dtype=float) if "atr" in df.columns \
-            else np.ones(len(df))
+            else None
         scfg = SignalConfig(
             threshold=float(acfg.get("threshold", 20.0)),
             direction=acfg.get("direction", "SHORT"),
