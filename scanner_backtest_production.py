@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""scanner_backtest_production.py — backtest de producción (usa wrapper)."""
+"""scanner_backtest_production.py — backtest de producción (usa get_score)."""
 from __future__ import annotations
 import os, json
 from datetime import datetime, timezone
 
-from WagnerJunkToys4 import (
-    compute_dog_score, simulate_short_v3, compute_metrics,
+from WagnerJunkToys4 import simulate_short_v3, compute_metrics
+from scanner_lab import (
+    generate_signals, SignalConfig, _call_fetch_recent,
+    get_score, _extract_atr,
 )
-from scanner_lab import generate_signals, SignalConfig, _call_fetch_recent
 from scanner_engine import load_config
 
 
@@ -33,9 +34,8 @@ def run(cfg_path="scanner_config.yaml", days=365):
         df = _call_fetch_recent(sym, tf, days, "auto")
         if df is None or len(df) < 50:
             continue
-        score = compute_dog_score(df, global_cfg)
-        atr = df["atr"].to_numpy(dtype=float) if "atr" in df.columns \
-            else None
+        score = get_score(df, global_cfg)
+        atr = _extract_atr(df)
         scfg = SignalConfig(
             threshold=float(acfg.get("threshold", 20.0)),
             direction=acfg.get("direction", "SHORT"),
@@ -52,8 +52,7 @@ def run(cfg_path="scanner_config.yaml", days=365):
             be_offset_pct=float(acfg.get("be_offset_pct", 0.0)),
             trail_mode=acfg.get("trail_mode", "none"),
             trail_activation_pct=float(acfg.get("trail_activation_pct", 0.0)),
-            trail_dist_atr=float(acfg.get("trail_dist_atr", 1.5)),
-        )
+            trail_dist_atr=float(acfg.get("trail_dist_atr", 1.5)))
         m = compute_metrics(trades)
         results.append({"symbol": sym, "timeframe": tf, "metrics": m})
     with open(os.path.join(out_dir, "production_backtest.json"), "w") as f:
