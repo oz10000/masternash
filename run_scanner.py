@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-run_scanner.py — CLI (restaurado). lab / scan / dashboard / compat.
-"""
+"""run_scanner.py — CLI (lab / scan / dashboard / compat)."""
 from __future__ import annotations
 import argparse, json, os, sys, subprocess
-from scanner_lab import run_full_lab, generate_signals, SignalConfig
+from scanner_lab import (
+    run_full_lab, generate_signals, SignalConfig, _call_fetch_recent,
+)
 from scanner_engine import scan_market, load_config
-from WagnerJunkToys4 import fetch_recent, compute_dog_score
+from WagnerJunkToys4 import compute_dog_score
 
 
 def cmd_lab(args):
@@ -35,13 +35,12 @@ def cmd_dashboard(args):
 
 
 def cmd_compat(args):
-    """Compara señal nueva contra legacy si existe. Sin legacy → reporte explícito."""
-    df = fetch_recent(args.symbol, args.timeframe, days=args.days)
+    df = _call_fetch_recent(args.symbol, args.timeframe, args.days, "auto")
     if df is None:
         print("sin datos"); return 2
     score = compute_dog_score(df, {})
     atr = df["atr"].to_numpy(dtype=float) if "atr" in df.columns \
-        else np.ones(len(df))
+        else None
     scfg = SignalConfig(threshold=args.threshold, warmup=300)
     new_sig = generate_signals(df, score, atr, scfg)
     report = {
@@ -49,14 +48,11 @@ def cmd_compat(args):
         "n_signals_new": new_sig.n_signals(),
         "signal_file_hash": new_sig.signal_file_hash,
         "legacy_available": False,
-        "legacy_note": (
-            "El generador legacy _generate_signals_from no está presente "
-            "en esta rama. La señal nueva delega en compute_dog_score "
-            "original. Si existe la rama legacy, extender este comando para "
-            "comparar entries arrays bit a bit."),
+        "legacy_note": ("El generador legacy _generate_signals_from no está "
+                        "en esta rama. La señal nueva delega en "
+                        "compute_dog_score original."),
     }
-    out = args.out or "compat_report.json"
-    with open(out, "w") as f:
+    with open(args.out or "compat_report.json", "w") as f:
         json.dump(report, f, indent=2)
     return 0
 
