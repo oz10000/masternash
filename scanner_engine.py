@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-scanner_engine.py — Motor de producción (restaurado).
-Lee scanner_config.yaml, genera señales. No ejecuta backtesting.
-"""
+"""scanner_engine.py — Motor de producción (restaurado + wrapper)."""
 from __future__ import annotations
 import os, math
 from datetime import datetime, timezone
@@ -11,10 +8,10 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from WagnerJunkToys4 import (
-    fetch_recent, compute_dog_score, resample_tf, _interval_minutes,
+from WagnerJunkToys4 import compute_dog_score, _interval_minutes
+from scanner_lab import (
+    generate_signals, SignalConfig, _call_fetch_recent,
 )
-from scanner_lab import generate_signals, SignalConfig
 
 
 def load_config(path=None):
@@ -27,7 +24,6 @@ def load_config(path=None):
 
 
 def _is_approved(acfg):
-    """Comportamiento original: validation.approved False → ignorar."""
     val = acfg.get("validation")
     if isinstance(val, dict) and val.get("approved") is False:
         return False
@@ -49,7 +45,7 @@ def scan_market(cfg, mode="manual", top_k=None, lookback=2):
         days = max(2, int(math.ceil(
             (global_cfg.get("warmup_bars", 300) + lookback)
             * _interval_minutes(tf) / 1440.0)) + 1)
-        df = fetch_recent(sym, tf, days=days)
+        df = _call_fetch_recent(sym, tf, days, "auto")
         if df is None or len(df) < 50:
             continue
         score = compute_dog_score(df, global_cfg)
