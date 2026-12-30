@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""scanner_engine.py — Motor de producción (restaurado + wrapper)."""
+"""scanner_engine.py — Motor de producción (usa get_score)."""
 from __future__ import annotations
 import os, math
 from datetime import datetime, timezone
@@ -8,9 +8,10 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from WagnerJunkToys4 import compute_dog_score, _interval_minutes
+from WagnerJunkToys4 import _interval_minutes
 from scanner_lab import (
     generate_signals, SignalConfig, _call_fetch_recent,
+    get_score, _extract_atr,
 )
 
 
@@ -48,9 +49,8 @@ def scan_market(cfg, mode="manual", top_k=None, lookback=2):
         df = _call_fetch_recent(sym, tf, days, "auto")
         if df is None or len(df) < 50:
             continue
-        score = compute_dog_score(df, global_cfg)
-        atr = df["atr"].to_numpy(dtype=float) if "atr" in df.columns \
-            else np.ones(len(df))
+        score = get_score(df, global_cfg)
+        atr = _extract_atr(df)
         scfg = SignalConfig(
             threshold=float(acfg.get("threshold", 20.0)),
             direction=acfg.get("direction", "SHORT"),
@@ -63,7 +63,6 @@ def scan_market(cfg, mode="manual", top_k=None, lookback=2):
                     "score": float(score[i]),
                     "entry": float(sigset.entry_prices[i]),
                     "timeframe": tf,
-                    "signal_file_hash": sigset.signal_file_hash,
-                })
+                    "signal_file_hash": sigset.signal_file_hash})
     return {"n_signals": len(signals), "signals": signals,
             "skipped_unapproved": skipped}
